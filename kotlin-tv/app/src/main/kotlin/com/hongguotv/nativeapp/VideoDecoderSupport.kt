@@ -32,12 +32,24 @@ internal fun videoDecoderCandidates(
     candidates: List<MediaCodecInfo>,
     format: Format,
     mode: VideoDecoderMode,
-): List<MediaCodecInfo> = orderVideoDecoders(
-    candidates.filter {
+): List<MediaCodecInfo> {
+    val filtered = candidates.filter {
         if (it.softwareOnly) supportsSoftwareFormat(it, format) else mode != VideoDecoderMode.SOFTWARE_ONLY
-    },
-    { it.softwareOnly }, { it.hardwareAccelerated }, { it.isFormatSupported(format) },
-) { supportsCompatibleHevc(it, format, mode) }
+    }
+    val ordered = orderVideoDecoders(
+        filtered,
+        { it.softwareOnly }, { it.hardwareAccelerated }, { it.isFormatSupported(format) },
+    ) { supportsCompatibleHevc(it, format, mode) }
+    if (ordered.isNotEmpty()) return ordered
+    // 片源把 1080P SDR 标成 Main@L6.2（codec 串 hvc1.1.6.L186）时，严格过滤会把本机唯一
+    // 可用的硬解也筛掉，ExoPlayer 拿到空候选直接报 ERROR_CODE_DECODER_INIT_FAILED
+    // （MiTV 4A / API 23 实测 decoders= 空）。HEVC 下退回平台候选并硬件优先，由实际 init
+    // 与 setEnableDecoderFallback 兜底；其它编码维持原判据，不下调安全边界。
+    if (format.sampleMimeType == MimeTypes.VIDEO_H265) {
+        return filtered.sortedByDescending { it.hardwareAccelerated }
+    }
+    return ordered
+}
 
 /** The source commonly declares Main@L6.2 even for small SDR video. Only relax that known
  * declaration, within 1080P/30fps and the decoder's actual profile/size/rate capabilities.

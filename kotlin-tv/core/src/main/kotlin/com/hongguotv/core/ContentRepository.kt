@@ -865,6 +865,25 @@ constructor(
             throw IOException("完整分集暂不可用，请稍后重试", failure)
         }
 
+    /** 未签名 GET 形态：身份字段只进 query，不附带 x-gorgon/x-medusa 等签名头。 */
+    private fun unsignedTabRequest(
+        base: String,
+        identity: PlaybackDeviceSession.Profile,
+        extra: Map<String, String>,
+    ): Request.Builder {
+        val query = identity.values + ("_rticket" to clock().toString()) + extra
+        val url =
+            base + "?" + query.entries.joinToString("&") { (key, value) ->
+                "${Signer.encode(key)}=${Signer.encode(value)}"
+            }
+        return Request.Builder()
+            .url(url)
+            .header("User-Agent", VendorConstants.PLAYER_UA)
+            .header("Accept", "application/json; charset=utf-8")
+            .apply { if (identity.cookie.isNotBlank()) header("Cookie", identity.cookie) }
+            .get()
+    }
+
     /**
      * 官方 App 现行的播放模型接口：`GET /reading/bookapi/video_tab/multi_video_model/v1/`。
      *
@@ -875,6 +894,9 @@ constructor(
      *   波动；同日后续采样中，新连接仍空，同身份同一集静默一分钟后仍空，新会话首发可用。
      *   尚不能区分频率限制、签名/请求指纹校验与身份/路径限制，轮换不保证恢复。
      *   当日缺 Cookie 或 x-ss-stub 的 POST 形态均空，保留完整签名与会话形态。
+     * - 2026-12-02 `--signmatrix` 复测（同一分钟窗、三种身份）：签名 GET/POST 在全部域名
+     *   均为 200 + 0 字节，未签名 GET（身份 query + UA + Cookie）稳定出五档。故先试未签名
+     *   形态，失败再回签名形态，两个窗口都能覆盖。
      * 官方 APK（classes5.dex 的 `RpcOperation`）仍保留这条 GET 路径，参数取自
      * `GetVideoModelRequest` 的 `@SerializedName`（snake_case）；缺任一字段服务端回
      * `100103 PARAM_INVALID`。
@@ -897,19 +919,27 @@ constructor(
             "use_os_player" to "0", "video_platform" to "1024", "source" to "0",
             "from_video_id" to "",
         )
-        val request = if (mobileV5) MobilePlayback.videoTabRequest(id, identity.values, host, clock())
-        else playbackRequest(
-            "https://$host/reading/bookapi/video_tab/multi_video_model/v1/",
-            identity, extra,
-        )
+        val base = "https://$host/reading/bookapi/video_tab/multi_video_model/v1/"
         val text = try {
-            fetchPlaybackModel(request, transport, trace, PlaybackRequestTrace.Stage.GET)
-        } catch (problem: IOException) {
-            if (strict || Thread.currentThread().isInterrupted) throw problem
-            return null
-        } catch (problem: RuntimeException) {
-            if (strict) throw problem
-            return null
+            fetchPlaybackModel(
+                unsignedTabRequest(base, identity, extra), transport, trace,
+                PlaybackRequestTrace.Stage.GET,
+            )
+        } catch (unsignedProblem: Exception) {
+            // 未签名窗口被关时保留签名形态；strict 的抛出语义交给后一次尝试决定。
+            if (Thread.currentThread().isInterrupted) throw unsignedProblem
+            try {
+                val signed =
+                    if (mobileV5) MobilePlayback.videoTabRequest(id, identity.values, host, clock())
+                    else playbackRequest(base, identity, extra)
+                fetchPlaybackModel(signed, transport, trace, PlaybackRequestTrace.Stage.GET)
+            } catch (problem: IOException) {
+                if (strict || Thread.currentThread().isInterrupted) throw problem
+                return null
+            } catch (problem: RuntimeException) {
+                if (strict) throw problem
+                return null
+            }
         }
         val root = runCatching { JSONObject(text) }.getOrNull()
         if (root == null) {
